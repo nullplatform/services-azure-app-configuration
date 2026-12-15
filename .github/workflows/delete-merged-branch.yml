@@ -1,0 +1,56 @@
+name: delete-merged-branch
+
+# Deletes the branch of a pull request once it is merged. Repositories created
+# from this template do not inherit its settings, so "Automatically delete head
+# branches" starts disabled in each of them and only a repository admin can turn
+# it on. This does the same with the repository token. It is harmless where the
+# setting is enabled: the branch is already gone and the job says so.
+on:
+  pull_request:
+    types: [closed]
+
+permissions:
+  contents: write
+  pull-requests: read
+
+jobs:
+  delete-merged-branch:
+    # Only merged pull requests whose branch lives in this repository: a fork's
+    # branch is not ours to delete. The default branch is never deleted.
+    if: >-
+      ${{ github.event.pull_request.merged &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.event.pull_request.head.ref != github.event.repository.default_branch }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Delete the merged branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          # Through the environment, never interpolated into the script: the
+          # branch name is chosen by whoever opens the pull request.
+          BRANCH: ${{ github.event.pull_request.head.ref }}
+        run: |
+          set -euo pipefail
+
+          # Deleting a branch through the API closes the open pull requests that
+          # target it (GitHub's own setting retargets them instead), and the
+          # branch may still be the head of another open pull request.
+          as_base=$(gh pr list --state open --base "$BRANCH" --json number --jq 'length')
+          as_head=$(gh pr list --state open --head "$BRANCH" --json number --jq 'length')
+          if [ "$as_base" -gt 0 ] || [ "$as_head" -gt 0 ]; then
+            echo "::notice::Kept $BRANCH: another open pull request still uses it."
+            exit 0
+          fi
+
+          # Escaped segment by segment: the refs API takes the slashes of the name as is.
+          encoded=$(jq -rn --arg b "$BRANCH" '$b | split("/") | map(@uri) | join("/")')
+          if out=$(gh api -X DELETE "repos/$GH_REPO/git/refs/heads/$encoded" 2>&1); then
+            echo "Deleted $BRANCH."
+          elif grep -q -e "Reference does not exist" -e "HTTP 404" <<<"$out"; then
+            echo "$BRANCH was already deleted."
+          else
+            # A protected branch, for instance. Not worth a red check on a merged
+            # pull request.
+            echo "::warning::Could not delete $BRANCH: $out"
+          fi
