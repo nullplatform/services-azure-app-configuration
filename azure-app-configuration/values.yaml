@@ -1,0 +1,34 @@
+# Azure App Configuration service: static configuration, not shown in the UI.
+#
+# EVERY KEY IS OPTIONAL and the file can stay as shipped. A value set here wins over the
+# worker environment (it is a pin); an organization normally sets the environment of the
+# np-azure-app-configuration worker instead (README, Install) and never edits this file.
+#
+# NEVER put a secret here: the file is committed and baked into the image.
+
+# Existing resource group the stores are created in. The service never creates or
+# deletes resource groups. Otherwise from $APPCONFIG_RESOURCE_GROUP, then $RESOURCE_GROUP
+# (the one a nullplatform Azure agent already carries).
+resource_group_name: ""
+
+# Azure region of the stores. Otherwise from $APPCONFIG_LOCATION; empty means the
+# resource group's own region.
+location: ""
+
+# Plan of each store, by the service's environment: comma-separated <environment>=<sku>
+# pairs, environments compared case-insensitively. Plans: free, developer, standard,
+# premium. Otherwise from $APPCONFIG_SKU_BY_ENVIRONMENT.
+sku_by_environment: ""
+
+# Plan of an environment sku_by_environment does not list. Otherwise from
+# $APPCONFIG_DEFAULT_SKU, then standard.
+default_sku: ""
+
+# The service dimension that names its environment. Otherwise from
+# $APPCONFIG_ENVIRONMENT_DIMENSION, then environment.
+environment_dimension: ""
+
+# Resource group where the k8s scopes create their managed identities (their
+# IAM.AZURE.RESOURCE_GROUP). Required to link. Otherwise from
+# $APPCONFIG_APP_IDENTITY_RESOURCE_GROUP.
+app_identity_resource_group: ""

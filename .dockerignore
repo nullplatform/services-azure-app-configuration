@@ -6,3 +6,4 @@ Dockerfile
 **/.terraform
 **/*.tfstate*
 mise.toml
+azure-event-hub/tests

@@ -1,0 +1,10 @@
+#!/bin/bash
+# shellcheck source-path=SCRIPTDIR
+# read: the stored state of the service, as the action results.
+set -euo pipefail
+# shellcheck source=lib/context
+source "$SERVICE_PATH/scripts/lib/context"
+
+RESULTS=$(echo "$STORED" | jq -c '{store_name, endpoint, sku, environment, public_network_access, resource_group_name, location}')
+np service action update --results "$RESULTS" >/dev/null
+echo "$RESULTS"
