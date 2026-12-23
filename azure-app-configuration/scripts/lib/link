@@ -1,0 +1,16 @@
+#!/bin/bash
+# Sourced by the link scripts after lib/context.
+
+# Stores <attributes json> on the link, and <results json> (default: the same attributes) as
+# the results of this link action. When the action ends, nullplatform writes its results
+# over the link's attributes, and the results start as the action's parameters: written
+# explicitly, they keep what the worker decided (the access, the identities the link
+# granted) instead of what the form sent.
+store_link_attributes() {
+  local attrs="$1" results="${2:-$1}" out
+  np link patch --id "$LINK_ID" --body "$(jq -n --argjson attrs "$attrs" '{attributes: $attrs}')" >/dev/null ||
+    die "could not write the attributes of link $LINK_ID"
+  [ -n "$ACTION_ID" ] || die "the action id is missing from the context: the attributes of link $LINK_ID cannot be kept"
+  out=$(np link action update --link-id "$LINK_ID" --link-action-id "$ACTION_ID" --results "$results" --format json 2>&1) ||
+    die "could not write the results of action $ACTION_ID of link $LINK_ID, so the action's parameters would replace its attributes: $out"
+}

@@ -1,0 +1,155 @@
+#!/bin/bash
+# Sourced by every action script: action ids, static configuration, and the service's store.
+# shellcheck disable=SC2034  # the variables are read by the scripts that source this file
+
+die() {
+  echo "ERROR: $*" >&2
+  exit 1
+}
+
+SERVICE_ID=$(echo "$CONTEXT" | jq -r '.service.id // empty')
+SERVICE_SLUG=$(echo "$CONTEXT" | jq -r '.service.slug // empty')
+ACTION_ID=$(echo "$CONTEXT" | jq -r '.id // empty')
+ACTION_TYPE=$(echo "$CONTEXT" | jq -r '.type // empty')
+LINK_ID=$(echo "$CONTEXT" | jq -r '.link.id // empty')
+[ -n "$SERVICE_ID" ] || die "service id missing from the action context"
+
+# --- Static configuration ----------------------------------------------------
+# values.yaml wins over the worker environment: a value set there is a pin. The
+# file is flat (key: "value"), so grep reads it without adding yq to the image.
+VALUES_FILE="$SERVICE_PATH/values.yaml"
+yaml_value() {
+  grep -E "^$1:" "$VALUES_FILE" 2>/dev/null | head -1 |
+    sed -E "s/^$1:[[:space:]]*//; s/[[:space:]]*#.*$//; s/^[\"']//; s/[\"']$//" || true
+}
+
+RESOURCE_GROUP=$(yaml_value resource_group_name)
+RESOURCE_GROUP="${RESOURCE_GROUP:-${APPCONFIG_RESOURCE_GROUP:-${RESOURCE_GROUP:-}}}"
+LOCATION=$(yaml_value location)
+LOCATION="${LOCATION:-${APPCONFIG_LOCATION:-}}"
+SKU_BY_ENVIRONMENT=$(yaml_value sku_by_environment)
+SKU_BY_ENVIRONMENT="${SKU_BY_ENVIRONMENT:-${APPCONFIG_SKU_BY_ENVIRONMENT:-}}"
+DEFAULT_SKU=$(yaml_value default_sku)
+DEFAULT_SKU="${DEFAULT_SKU:-${APPCONFIG_DEFAULT_SKU:-standard}}"
+ENVIRONMENT_DIMENSION=$(yaml_value environment_dimension)
+ENVIRONMENT_DIMENSION="${ENVIRONMENT_DIMENSION:-${APPCONFIG_ENVIRONMENT_DIMENSION:-environment}}"
+# Links: where the scopes create their managed identities (their IAM.AZURE.RESOURCE_GROUP).
+APP_IDENTITY_RESOURCE_GROUP=$(yaml_value app_identity_resource_group)
+APP_IDENTITY_RESOURCE_GROUP="${APP_IDENTITY_RESOURCE_GROUP:-${APPCONFIG_APP_IDENTITY_RESOURCE_GROUP:-}}"
+# Azure identity of the worker. The azurerm provider and backend read ARM_*; a nullplatform
+# Azure agent and the AKS workload identity webhook set AZURE_*. Two modes:
+# - workload identity: the webhook mounts a federated token and sets AZURE_FEDERATED_TOKEN_FILE,
+#   AZURE_CLIENT_ID (the managed identity) and AZURE_TENANT_ID. No secret is involved, and it
+#   wins when present, so a leftover client secret in the agent's environment is ignored.
+# - service principal: ARM_CLIENT_SECRET or AZURE_CLIENT_SECRET.
+if [ -n "${AZURE_FEDERATED_TOKEN_FILE:-}" ]; then
+  [ -r "$AZURE_FEDERATED_TOKEN_FILE" ] || die "AZURE_FEDERATED_TOKEN_FILE='$AZURE_FEDERATED_TOKEN_FILE' is not readable: is the worker pod labelled azure.workload.identity/use=true?"
+  AZURE_AUTH_MODE="workload identity"
+  # The webhook's client id is the federated identity's; an ARM_CLIENT_ID of another app would not match.
+  export ARM_CLIENT_ID="${AZURE_CLIENT_ID:-${ARM_CLIENT_ID:-}}"
+  export ARM_TENANT_ID="${AZURE_TENANT_ID:-${ARM_TENANT_ID:-}}"
+  export ARM_USE_OIDC=true
+  export ARM_OIDC_TOKEN_FILE_PATH="$AZURE_FEDERATED_TOKEN_FILE"
+  unset ARM_CLIENT_SECRET
+else
+  AZURE_AUTH_MODE="client secret"
+  export ARM_CLIENT_ID="${ARM_CLIENT_ID:-${AZURE_CLIENT_ID:-}}"
+  export ARM_TENANT_ID="${ARM_TENANT_ID:-${AZURE_TENANT_ID:-}}"
+  export ARM_CLIENT_SECRET="${ARM_CLIENT_SECRET:-${AZURE_CLIENT_SECRET:-}}"
+  [ -n "$ARM_CLIENT_SECRET" ] || die "no Azure credentials: label the worker pod for workload identity (AZURE_FEDERATED_TOKEN_FILE) or set ARM_CLIENT_SECRET (README, Azure identity)"
+fi
+[ -n "$ARM_CLIENT_ID" ] || die "no Azure client id: set AZURE_CLIENT_ID or ARM_CLIENT_ID on the worker"
+[ -n "$ARM_TENANT_ID" ] || die "no Azure tenant: set AZURE_TENANT_ID or ARM_TENANT_ID on the worker"
+export AZURE_AUTH_MODE
+SUBSCRIPTION_ID="${ARM_SUBSCRIPTION_ID:-${AZURE_SUBSCRIPTION_ID:-}}"
+export ARM_SUBSCRIPTION_ID="$SUBSCRIPTION_ID"
+
+[ -n "$RESOURCE_GROUP" ] || die "no resource group: set APPCONFIG_RESOURCE_GROUP (or RESOURCE_GROUP) on the worker (README, Install)"
+[ -n "$SUBSCRIPTION_ID" ] || die "no Azure subscription: set AZURE_SUBSCRIPTION_ID or ARM_SUBSCRIPTION_ID on the worker"
+# Azure naming rules; both end up in resource ids.
+[[ "$RESOURCE_GROUP" =~ ^[-A-Za-z0-9._()]{1,90}$ ]] || die "invalid resource group name '$RESOURCE_GROUP'"
+[[ "$SUBSCRIPTION_ID" =~ ^[0-9a-fA-F-]{36}$ ]] || die "invalid Azure subscription id '$SUBSCRIPTION_ID'"
+[ -z "$LOCATION" ] || [[ "$LOCATION" =~ ^[a-z0-9]{2,40}$ ]] || die "invalid Azure location '$LOCATION' (for example eastus2)"
+[[ "$ENVIRONMENT_DIMENSION" =~ ^[A-Za-z0-9_.-]{1,64}$ ]] || die "invalid environment dimension '$ENVIRONMENT_DIMENSION'"
+
+# --- The service's store -----------------------------------------------------
+# On the service create, the settings come from the action parameters. Afterwards the
+# store and its plan are read from the stored service only: a caller passing other
+# attributes in an action cannot point the worker at someone else's store.
+IS_SERVICE_CREATE=false
+if [ "$ACTION_TYPE" = "create" ] && [ -z "$LINK_ID" ]; then
+  IS_SERVICE_CREATE=true
+fi
+
+SERVICE_RAW=$(np service read --id "$SERVICE_ID" --format json) ||
+  die "could not read service $SERVICE_ID"
+SERVICE_DIMENSIONS=$(echo "$SERVICE_RAW" | jq -c '.dimensions // {} | if type == "object" then . else {} end') ||
+  die "could not parse service $SERVICE_ID"
+if [ "$IS_SERVICE_CREATE" = "true" ]; then
+  STORED='{}'
+else
+  STORED=$(echo "$SERVICE_RAW" | jq -c '.attributes // {}') ||
+    die "could not parse the attributes of service $SERVICE_ID"
+fi
+
+# A parameter of this action (flat or under .attributes), else the stored value.
+# Not `//` across the three: jq treats false as missing, so an explicit false would be lost.
+param() {
+  echo "$CONTEXT" | jq -c --arg k "$1" --argjson stored "$STORED" '
+    [.parameters[$k], .parameters.attributes[$k], $stored[$k]] | map(select(. != null)) | if length > 0 then .[0] else null end'
+}
+
+# <slug>-<first 8 alphanumerics of the service id>: store names are global in Azure, so
+# the service id keeps them apart. Always derived from the service, never read from its
+# attributes, so every action reaches the store its own create made.
+slug_part=$(printf '%s' "$SERVICE_SLUG" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9-]/-/g; s/--*/-/g; s/^-*//' | cut -c1-40 | sed 's/-*$//')
+id_part=$(printf '%s' "$SERVICE_ID" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9' | cut -c1-8)
+DERIVED_NAME="${slug_part:+$slug_part-}$id_part"
+
+# The service's environment: the value of its environment dimension, lowercased.
+ENVIRONMENT=$(echo "$SERVICE_DIMENSIONS" | jq -r --arg d "$ENVIRONMENT_DIMENSION" '.[$d] // "" | tostring | ascii_downcase')
+
+# The plan of <environment> in SKU_BY_ENVIRONMENT, else DEFAULT_SKU.
+sku_for_environment() {
+  local env="$1" pair key value pairs
+  IFS=',' read -r -a pairs <<<"$SKU_BY_ENVIRONMENT"
+  for pair in ${pairs[@]+"${pairs[@]}"}; do
+    key=$(printf '%s' "${pair%%=*}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
+    value=$(printf '%s' "${pair#*=}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
+    if [ -n "$env" ] && [ "$key" = "$env" ]; then
+      printf '%s' "$value"
+      return 0
+    fi
+  done
+  printf '%s' "$DEFAULT_SKU" | tr '[:upper:]' '[:lower:]'
+}
+
+STORE_NAME="$DERIVED_NAME"
+if [ "$IS_SERVICE_CREATE" = "true" ]; then
+  # Fixed at creation: Azure cannot move a store to a lower plan.
+  SKU=$(sku_for_environment "$ENVIRONMENT")
+else
+  SKU=$(echo "$STORED" | jq -r --arg sku "$(sku_for_environment "$ENVIRONMENT")" '.sku // $sku')
+fi
+PUBLIC_NETWORK_ACCESS=$(param public_network_access | jq -r '. // "Enabled"')
+
+STORE_ID="/subscriptions/$SUBSCRIPTION_ID/resourceGroups/$RESOURCE_GROUP/providers/Microsoft.AppConfiguration/configurationStores/$STORE_NAME"
+STORE_ENDPOINT="https://$STORE_NAME.azconfig.io"
+
+export SERVICE_ID SERVICE_SLUG ACTION_ID ACTION_TYPE LINK_ID
+export RESOURCE_GROUP LOCATION SUBSCRIPTION_ID APP_IDENTITY_RESOURCE_GROUP ENVIRONMENT
+export STORE_NAME STORE_ID STORE_ENDPOINT SKU PUBLIC_NETWORK_ACCESS
+
+# Validates the store name before it reaches tofu.
+validate_name() {
+  [[ "$STORE_NAME" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{3,48}[a-zA-Z0-9])$ ]] && [[ "$STORE_NAME" != *--* ]] ||
+    die "invalid store name '$STORE_NAME' (5 to 50 letters, digits and single dashes)"
+}
+
+# The values Azure accepts; the spec enforces them in the UI, this guards the API.
+validate_settings() {
+  [[ "$SKU" =~ ^(free|developer|standard|premium)$ ]] ||
+    die "the plan of environment '${ENVIRONMENT:-none}' is '$SKU'; it must be free, developer, standard or premium (APPCONFIG_SKU_BY_ENVIRONMENT, APPCONFIG_DEFAULT_SKU)"
+  [[ "$PUBLIC_NETWORK_ACCESS" =~ ^(Enabled|Disabled)$ ]] ||
+    die "public_network_access must be Enabled or Disabled, got '$PUBLIC_NETWORK_ACCESS'"
+}

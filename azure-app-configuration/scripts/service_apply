@@ -1,0 +1,55 @@
+#!/bin/bash
+# shellcheck source-path=SCRIPTDIR
+# create / update: the App Configuration store of this service, in the configured resource group.
+set -euo pipefail
+# shellcheck source=lib/context
+source "$SERVICE_PATH/scripts/lib/context"
+# shellcheck source=lib/tofu
+source "$SERVICE_PATH/scripts/lib/tofu"
+
+validate_name
+validate_settings
+echo "service=$SERVICE_ID action=$ACTION_TYPE store=$STORE_NAME resource_group=$RESOURCE_GROUP environment=${ENVIRONMENT:-none} sku=$SKU public_network_access=$PUBLIC_NETWORK_ACCESS"
+
+VARS=$(jq -n \
+  --arg subscription_id "$SUBSCRIPTION_ID" \
+  --arg resource_group_name "$RESOURCE_GROUP" \
+  --arg location "$LOCATION" \
+  --arg store_name "$STORE_NAME" \
+  --arg sku "$SKU" \
+  --arg public_network_access "$PUBLIC_NETWORK_ACCESS" \
+  --arg service_id "$SERVICE_ID" \
+  --arg environment "$ENVIRONMENT" \
+  '{subscription_id: $subscription_id, resource_group_name: $resource_group_name,
+    location: $location, store_name: $store_name, sku: $sku,
+    public_network_access: $public_network_access, service_id: $service_id,
+    environment: $environment}')
+
+# On update the store already belongs to this service: re-import it if the state was lost,
+# and refuse any change Azure can only make by recreating it (the key-values would go).
+IMPORTS=()
+if [ "$IS_SERVICE_CREATE" = "false" ]; then
+  IMPORTS+=("azurerm_app_configuration.this=$STORE_ID")
+  export TOFU_FORBID_REPLACE=true
+fi
+
+run_tofu deployment "$SERVICE_ID/store" apply "$VARS" ${IMPORTS[@]+"${IMPORTS[@]}"}
+
+ENDPOINT=$(tofu -chdir="$TOFU_WORK_DIR" output -raw endpoint)
+STORE_LOCATION=$(tofu -chdir="$TOFU_WORK_DIR" output -raw location)
+
+ATTRIBUTES=$(jq -n \
+  --arg store_name "$STORE_NAME" \
+  --arg endpoint "$ENDPOINT" \
+  --arg sku "$SKU" \
+  --arg environment "$ENVIRONMENT" \
+  --arg public_network_access "$PUBLIC_NETWORK_ACCESS" \
+  --arg resource_group_name "$RESOURCE_GROUP" \
+  --arg location "$STORE_LOCATION" \
+  '{store_name: $store_name, endpoint: $endpoint, sku: $sku, environment: $environment,
+    public_network_access: $public_network_access, resource_group_name: $resource_group_name,
+    location: $location}')
+np service patch --id "$SERVICE_ID" --body "$(jq -n --argjson attrs "$ATTRIBUTES" '{attributes: $attrs}')" >/dev/null
+# Also the results of this action, so the action's parameters do not replace what the worker stored.
+np service action update --results "$ATTRIBUTES" >/dev/null
+echo "Service attributes stored: store $STORE_NAME ($SKU) at $ENDPOINT"

@@ -1,0 +1,387 @@
+#!/bin/bash
+# Sourced by the link scripts, after lib/context and lib/tofu.
+#
+# A link grants an App Configuration data role on the service's store to the managed
+# identities of the scopes it covers, as each scope publishes it: a scope run by
+# nullplatform/scopes with IAM.MODE azure writes scope_identity ({name, principal_id,
+# client_id, resource_id, ...}) into the attributes of its service. Nothing here builds or
+# checks identity names.
+#
+# Only identities of a single scope are granted: scopes with IAM.IDENTITY scope, whose
+# identity carries the tag scope_id of that scope. An identity several scopes share
+# (IAM.IDENTITY application) is refused. Since the link is unique (one per application) and
+# each identity belongs to one scope, no other link ever needs a role this link granted: a
+# link-update or an unlink revokes without looking at the other links.
+#
+# The scopes a link covers:
+# - a link to a scope: that scope, which must belong to the link's application;
+# - a link to dimensions: the application's scopes, not deleted, whose dimensions include
+#   every dimension of the link (values compared case-insensitively). A link without
+#   dimensions covers all of them.
+#
+# What is granted is always derived again from the platform (the scopes and what they
+# publish) and checked before anything is granted:
+# - the service the value is read from is the scope's own (its entity is the scope);
+# - the identity is in the configured resource group of the scopes' identities, in the
+#   worker's subscription (app_identity_resource_group);
+# - in Azure, the identity exists, has the published principal id and carries the tags the
+#   scopes put on the identities they create: application_id of the link's application and
+#   scope_id of the scope that published it.
+# The identities stored on a link (appconfig_identities) only say what it granted, so that a
+# link-update or an unlink knows what to revoke.
+#
+# The role follows the link's access: read grants App Configuration Data Reader, read_write
+# App Configuration Data Owner, both on the store only. The OpenTofu state is per principal
+# id and role.
+# shellcheck disable=SC2034  # the variables are read by the scripts that source this file
+
+UUID_RE='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+# Azure's resource id of a user-assigned managed identity: subscription, resource group, name.
+IDENTITY_ID_RE='^/subscriptions/([0-9a-fA-F-]{36})/resource[Gg]roups/([-A-Za-z0-9._()]{1,90})/providers/[Mm]icrosoft\.[Mm]anaged[Ii]dentity/user[Aa]ssigned[Ii]dentities/([-A-Za-z0-9_]{3,128})$'
+
+warn() {
+  echo "WARNING: $*" >&2
+}
+
+# entra_id links: the resource group of the scopes' identities, checked before anything
+# reaches Azure.
+validate_identity_settings() {
+  [ -n "$APP_IDENTITY_RESOURCE_GROUP" ] ||
+    die "links need the resource group of the scopes' managed identities: set APPCONFIG_APP_IDENTITY_RESOURCE_GROUP on the worker (the scopes' IAM.AZURE.RESOURCE_GROUP; README, Entra ID)"
+  [[ "$APP_IDENTITY_RESOURCE_GROUP" =~ ^[-A-Za-z0-9._()]{1,90}$ ]] ||
+    die "invalid resource group of the scopes' identities '$APP_IDENTITY_RESOURCE_GROUP'"
+}
+
+# Whether <resource id> is a managed identity in the worker's subscription and the
+# configured resource group of the scopes' identities (both compared case-insensitively,
+# as Azure does).
+in_identity_resource_group() {
+  [[ "$1" =~ $IDENTITY_ID_RE ]] || return 1
+  [ "$(printf '%s' "${BASH_REMATCH[1]}" | tr '[:upper:]' '[:lower:]')" = "$(printf '%s' "$SUBSCRIPTION_ID" | tr '[:upper:]' '[:lower:]')" ] &&
+    [ "$(printf '%s' "${BASH_REMATCH[2]}" | tr '[:upper:]' '[:lower:]')" = "$(printf '%s' "$APP_IDENTITY_RESOURCE_GROUP" | tr '[:upper:]' '[:lower:]')" ]
+}
+
+# The application id in <nrn>, or nothing.
+application_of() {
+  printf '%s' "$1" | jq -Rr 'capture("application=(?<id>[0-9]+)").id // ""'
+}
+
+# The link of this action as the API holds it, completed with the scope and dimensions of
+# the action's context when the API record leaves them out.
+current_link() {
+  local link
+  link=$(np link read --id "$LINK_ID" --format json) || die "could not read link $LINK_ID"
+  printf '%s' "$link" | jq -c --argjson ctx "$(echo "$CONTEXT" | jq -c '.link // {}')" '
+    . + {scope_id: (.scope_id // .scope.id // $ctx.scope_id // $ctx.scope.id),
+         dimensions: (if ((.dimensions // {}) | length) > 0 then .dimensions else ($ctx.dimensions // {}) end)}'
+}
+
+# The scope id of <link json>: its scope, else the scope level of its NRN; nothing for a
+# link to dimensions.
+scope_of_link() {
+  printf '%s' "$1" | jq -r '
+    (.scope_id // .scope.id // "" | tostring) as $s
+    | if $s != "" then $s else ((.entity_nrn // "") | capture("scope=(?<id>[0-9]+)").id // "") end'
+}
+
+# Prints the scopes <link json> covers as a JSON array. On failure, prints why on stderr
+# and returns 1.
+covered_scopes() {
+  local link="$1" lid app scope_id out scope_app dims
+  lid=$(printf '%s' "$link" | jq -r '.id // ""')
+  app=$(application_of "$(printf '%s' "$link" | jq -r '.entity_nrn // ""')")
+  if ! [[ "$app" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: could not resolve the application of link $lid" >&2
+    return 1
+  fi
+  scope_id=$(scope_of_link "$link")
+
+  if [ -n "$scope_id" ]; then
+    if ! [[ "$scope_id" =~ ^[0-9]+$ ]]; then
+      echo "ERROR: invalid scope id '$scope_id' on link $lid" >&2
+      return 1
+    fi
+    out=$(np scope read --id "$scope_id" --format json 2>&1) || {
+      echo "ERROR: could not read scope $scope_id of link $lid: $out" >&2
+      return 1
+    }
+    # Only a scope of the linking application.
+    scope_app=$(printf '%s' "$out" | jq -r '(.application_id // "" | tostring) as $a
+      | if $a != "" then $a else ((.nrn // "") | capture("application=(?<id>[0-9]+)").id // "") end' 2>/dev/null) || scope_app=""
+    if [ "$scope_app" != "$app" ]; then
+      echo "ERROR: scope $scope_id of link $lid belongs to application '$scope_app', not $app" >&2
+      return 1
+    fi
+    printf '%s' "$out" | jq -c '[.]'
+    return 0
+  fi
+
+  out=$(np scope list --application-id "$app" --all --limit 200 --format json 2>&1) || {
+    echo "ERROR: could not list the scopes of application $app for link $lid: $out" >&2
+    return 1
+  }
+  dims=$(printf '%s' "$link" | jq -c '.dimensions // {} | if type == "object" then . else {} end')
+  printf '%s' "$out" | jq -c --argjson dims "$dims" '
+    (if type == "array" then . elif type == "object" and (.results | type) == "array" then .results
+     else error("unexpected np scope list output") end)
+    | [.[] | select((.status // "" | IN("deleted", "deleting")) | not)
+        | select(. as $s | all($dims | to_entries[];
+            (($s.dimensions // {})[.key] // "" | tostring | ascii_downcase) == (.value | tostring | ascii_downcase)))]' || {
+    echo "ERROR: could not read the scopes of application $app for link $lid" >&2
+    return 1
+  }
+}
+
+# Prints the scope_identity <scope json> publishes in the attributes of its service, or
+# nothing when it publishes none. A published identity is taken only from the scope's own
+# service: its entity is the scope (its entity_nrn is the scope's NRN), else returns 4. On failure to read the service,
+# returns 1.
+published_identity() {
+  local scope="$1" scope_id instance_id svc ident scope_nrn svc_nrn
+  scope_id=$(printf '%s' "$scope" | jq -r '.id // "" | tostring')
+  instance_id=$(printf '%s' "$scope" | jq -r '.instance_id // ""')
+  [ -n "$instance_id" ] || return 0
+  svc=$(np service read --id "$instance_id" --format json 2>&1) || {
+    echo "ERROR: could not read the service of scope $scope_id: $svc" >&2
+    return 1
+  }
+  ident=$(printf '%s' "$svc" | jq -c '.attributes.scope_identity // empty | select(type == "object")' 2>/dev/null) || ident=""
+  [ -n "$ident" ] || return 0
+  scope_nrn=$(printf '%s' "$scope" | jq -r '.nrn // ""')
+  svc_nrn=$(printf '%s' "$svc" | jq -r '.entity_nrn // ""' 2>/dev/null) || svc_nrn=""
+  if [ -z "$scope_nrn" ] || [ "$svc_nrn" != "$scope_nrn" ]; then
+    echo "ERROR: service $instance_id of scope $scope_id belongs to '$svc_nrn', not to the scope ('$scope_nrn')" >&2
+    return 4
+  fi
+  printf '%s' "$ident"
+}
+
+# Prints the distinct identities the scopes covered by <link json> publish, as a JSON array
+# of {name, principal_id, resource_id, scopes}, principal ids lowercased. A scope that
+# publishes no identity, or one without principal_id or resource_id, is left out with a
+# warning; one with a malformed value fails. With <quiet> set, nothing is warned and a
+# malformed value is left out instead, and an identity several scopes share is not refused:
+# used on unlink to know what to revoke, never to grant. On failure, prints why on stderr and returns 1.
+link_identities() {
+  local link="$1" quiet="${2:-}" scopes scope sid ident principal resource name rc found=()
+  scopes=$(covered_scopes "$link") || return 1
+  while IFS= read -r scope; do
+    [ -n "$scope" ] || continue
+    sid=$(printf '%s' "$scope" | jq -r '.id // "" | tostring')
+    rc=0
+    ident=$(published_identity "$scope") || rc=$?
+    if [ "$rc" -eq 4 ] && [ -n "$quiet" ]; then
+      continue
+    fi
+    [ "$rc" -eq 0 ] || return 1
+    [ -n "$ident" ] || ident='{}'
+    principal=$(printf '%s' "$ident" | jq -r '.principal_id // "" | tostring')
+    resource=$(printf '%s' "$ident" | jq -r '.resource_id // "" | tostring')
+    if [ -z "$principal" ] || [ -z "$resource" ]; then
+      [ -n "$quiet" ] ||
+        warn "scope $sid publishes no Azure managed identity (scope_identity with principal_id and resource_id): it is not granted. It needs IAM.MODE azure, and an update of the scope if it was created before; then update this link"
+      continue
+    fi
+    if ! [[ "$principal" =~ $UUID_RE ]] || ! [[ "$resource" =~ $IDENTITY_ID_RE ]]; then
+      if [ -n "$quiet" ]; then
+        continue
+      fi
+      echo "ERROR: scope $sid publishes a scope_identity whose principal_id is not an object id or whose resource_id is not a user-assigned managed identity: '$principal', '$resource'" >&2
+      return 1
+    fi
+    if ! in_identity_resource_group "$resource"; then
+      if [ -n "$quiet" ]; then
+        continue
+      fi
+      echo "ERROR: scope $sid publishes managed identity '$resource', which is not in the resource group of the scopes' identities ($APP_IDENTITY_RESOURCE_GROUP, subscription $SUBSCRIPTION_ID)" >&2
+      return 1
+    fi
+    # The published name, else the one in the resource id: only for messages.
+    name=$(printf '%s' "$ident" | jq -r '.name // "" | tostring')
+    [ -n "$name" ] || name="${resource##*/}"
+    found+=("$(jq -nc --arg n "$name" --arg p "$principal" --arg r "$resource" --arg s "$sid" \
+      '{name: $n, principal_id: ($p | ascii_downcase), resource_id: $r, scopes: [$s]}')")
+  done < <(printf '%s' "$scopes" | jq -c '.[]')
+
+  local identities shared
+  identities=$(printf '%s\n' "${found[@]+"${found[@]}"}" | jq -sc '
+    group_by(.principal_id)
+    | map(.[0] + {scopes: (map(.scopes[]) | unique)})')
+  # Each identity must be a single scope's own: one several scopes share is never granted.
+  shared=$(printf '%s' "$identities" | jq -r '[.[] | select(.scopes | length > 1) | "\(.name) (scopes \(.scopes | join(", ")))"] | join("; ")')
+  if [ -n "$shared" ] && [ -z "$quiet" ]; then
+    echo "ERROR: entra_id links need an identity per scope (IAM.IDENTITY scope), and these are shared: $shared" >&2
+    return 1
+  fi
+  printf '%s' "$identities"
+}
+
+# Prints the identities <link json> holds a grant for, from its stored attributes, as a
+# JSON array of {name, principal_id, resource_id}.
+stored_identities() {
+  printf '%s' "$1" | jq -c '.attributes // {} |
+    [(.appconfig_identities // [])[]? | select(type == "object")
+       | {name: (.name // ""), principal_id: (.principal_id // "" | tostring | ascii_downcase), resource_id: (.resource_id // "")}]
+    | map(select(.principal_id | test("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")))
+    | unique_by(.principal_id)'
+}
+
+# Prints the role of <access>, one per line: reader for read, owner for read_write, and
+# both for all (what an unlink revokes, whatever the link says it had).
+link_roles() {
+  case "$1" in
+    read) echo reader ;;
+    read_write) echo owner ;;
+    all) printf 'reader\nowner\n' ;;
+    *) die "unknown access '$1'" ;;
+  esac
+}
+
+# Prints, one per line, "<principal id> <role>" for each identity in <identities json> and
+# the role(s) of <access> (link_roles).
+grants_of() {
+  local identities="$1" access="$2" role
+  while IFS= read -r role; do
+    [ -n "$role" ] || continue
+    printf '%s' "$identities" | jq -r --arg role "$role" '.[] | "\(.principal_id) \($role)"'
+  done < <(link_roles "$access")
+}
+
+# Checks in Azure that the identity at <resource id> exists, has <principal id>, and carries
+# the tags application_id=<application id> and scope_id, one of <scope ids> (a JSON array;
+# empty: any scope). Returns 2 when it does not exist, 3 when its principal id is another
+# one, 4 when its tags do not say it belongs to the application and those scopes.
+LOOKUP_INITIALIZED=""
+lookup_identity() {
+  local resource="$1" principal="$2" application="$3" scope_ids="$4" work out
+  [[ "$resource" =~ $IDENTITY_ID_RE ]] || die "invalid managed identity resource id '$resource'"
+  work="$SERVICE_PATH/output/work/${SERVICE_ID}/${ACTION_ID:-local}/identity"
+  if [ -z "$LOOKUP_INITIALIZED" ]; then
+    rm -rf "$work"
+    mkdir -p "$work"
+    cp "$SERVICE_PATH/identity"/*.tf "$work/"
+  fi
+  jq -n \
+    --arg subscription_id "${BASH_REMATCH[1]}" \
+    --arg identity_resource_group_name "${BASH_REMATCH[2]}" \
+    --arg identity_name "${BASH_REMATCH[3]}" \
+    --arg principal_id "$principal" \
+    --arg application_id "$application" \
+    --argjson scope_ids "$scope_ids" \
+    '{subscription_id: $subscription_id, identity_name: $identity_name,
+      identity_resource_group_name: $identity_resource_group_name, principal_id: $principal_id,
+      application_id: $application_id, scope_ids: $scope_ids}' >"$work/terraform.tfvars.json"
+
+  ensure_tofu
+  # One init per action: the identities differ only in their variables.
+  if [ -z "$LOOKUP_INITIALIZED" ]; then
+    tofu -chdir="$work" init -input=false -no-color >/dev/null || die "could not initialize the identity lookup"
+    LOOKUP_INITIALIZED=true
+  fi
+  if ! out=$(tofu -chdir="$work" plan -input=false -no-color 2>&1); then
+    if grep -qiE 'was not found|ResourceNotFound|StatusCode=404' <<<"$out"; then
+      return 2
+    fi
+    if grep -qF 'does not carry the tags' <<<"$out"; then
+      return 4
+    fi
+    if grep -qF 'Resource postcondition failed' <<<"$out"; then
+      return 3
+    fi
+    echo "$out" >&2
+    die "could not read managed identity $resource"
+  fi
+}
+
+# Prints, of the identities in <identities json> ({name, principal_id, resource_id}), those
+# that may be revoked for this link, as a JSON array. What a link stored as granted is kept
+# in its attributes, which the linking application can edit, so each one is verified first:
+# a managed identity in the resource group of the scopes' identities that exists in Azure
+# with that principal id and the tag application_id of this link's application
+# ($LINK_APPLICATION_ID). Any other is left out with a warning: one of another application
+# is never touched, and one that no longer exists cannot sign in, so its leftover assignment
+# grants nothing.
+owned_identities() {
+  local identities="$1" identity resource principal rc owned='[]'
+  while IFS= read -r identity; do
+    [ -n "$identity" ] || continue
+    resource=$(printf '%s' "$identity" | jq -r '.resource_id // ""')
+    principal=$(printf '%s' "$identity" | jq -r '.principal_id')
+    if ! in_identity_resource_group "$resource"; then
+      warn "link $LINK_ID: $principal (${resource:-no resource id}) is not a managed identity of the scopes' resource group; it is not revoked"
+      continue
+    fi
+    rc=0
+    lookup_identity "$resource" "$principal" "$LINK_APPLICATION_ID" '[]' || rc=$?
+    case "$rc" in
+      0) owned=$(printf '%s' "$owned" | jq -c --argjson i "$identity" '. + [$i]') ;;
+      2) warn "link $LINK_ID: $resource no longer exists, so it cannot sign in; its role assignment is left, granting nothing" ;;
+      *) warn "link $LINK_ID: $resource is not an identity of application $LINK_APPLICATION_ID with principal $principal; it is not revoked" ;;
+    esac
+  done < <(printf '%s' "$identities" | jq -c '.[]')
+  printf '%s' "$owned"
+}
+
+# The name of the role assignment of <principal id> and <role> on the service's store: a
+# UUID v5 (URL namespace) of the store id, the principal and the role definition, the
+# same the access module computes, so a lost state still finds the assignment.
+uuidv5_url() {
+  local hex variant
+  hex=$( { printf '\x6b\xa7\xb8\x11\x9d\xad\x11\xd1\x80\xb4\x00\xc0\x4f\xd4\x30\xc8'; printf '%s' "$1"; } |
+    { if command -v sha1sum >/dev/null 2>&1; then sha1sum; else shasum -a 1; fi; } | cut -c1-32)
+  variant=$(((16#${hex:16:1} & 3) | 8))
+  printf '%s-%s-5%s-%x%s-%s\n' "${hex:0:8}" "${hex:8:4}" "${hex:13:3}" "$variant" "${hex:17:3}" "${hex:20:12}"
+}
+
+role_definition_id() {
+  case "$1" in
+    reader) echo "516239f1-63e1-4d78-a4de-a74fb236a071" ;; # App Configuration Data Reader
+    owner) echo "5ae67dd6-50cb-40e7-96ff-dc2bfa4b606b" ;;  # App Configuration Data Owner
+    *) die "unknown role '$1'" ;;
+  esac
+}
+
+# The ARM id of the role assignment of <principal id> and <role> on the store.
+assignment_id() {
+  local key
+  key="$(printf '%s' "$STORE_ID" | tr '[:upper:]' '[:lower:]')|$1|$(role_definition_id "$2")"
+  printf '%s/providers/Microsoft.Authorization/roleAssignments/%s' "$STORE_ID" "$(uuidv5_url "$key")"
+}
+
+# The OpenTofu state key of the grant of <principal id> and <role>.
+access_state_key() {
+  printf '%s/access/%s/%s' "$SERVICE_ID" "$1" "$2"
+}
+
+# The tofu variables of the access module.
+access_vars() {
+  jq -n \
+    --arg subscription_id "$SUBSCRIPTION_ID" \
+    --arg store_id "$STORE_ID" \
+    --arg principal_id "$1" \
+    --arg role "$2" \
+    '{subscription_id: $subscription_id, store_id: $store_id, principal_id: $principal_id, role: $role}'
+}
+
+# Grants <role> to <principal id> on the store. This link, before a link-update, may
+# have made the assignment, or a state may have been lost: it is imported when the
+# state does not have it (a no-op when Azure has none). A plan that would delete an
+# assignment is refused.
+grant_role() {
+  TOFU_FORBID_REPLACE=true run_tofu access "$(access_state_key "$1" "$2")" apply "$(access_vars "$1" "$2")" \
+    "azurerm_role_assignment.this=$(assignment_id "$1" "$2")"
+}
+
+# Revokes each "<principal id> <role>" line of <grants>. <names json> maps principal ids to
+# names, for the messages only. Every identity here is a single scope's own and the link is
+# unique, so no other link holds these roles.
+revoke_roles() {
+  local grants="$1" names="$2" principal role name
+  while read -r principal role; do
+    [ -n "$principal" ] || continue
+    name=$(printf '%s' "$names" | jq -r --arg p "$principal" '.[$p] // "identity"')
+    run_tofu access "$(access_state_key "$principal" "$role")" destroy "$(access_vars "$principal" "$role")" \
+      "azurerm_role_assignment.this=$(assignment_id "$principal" "$role")"
+    echo "Link $LINK_ID: $role role of $name ($principal) on $STORE_NAME revoked"
+  done <<<"$grants"
+}
