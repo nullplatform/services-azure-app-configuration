@@ -1,8 +1,6 @@
 # syntax=docker/dockerfile:1
-# Worker image: the bridge runs the entrypoint on every action. This image adds OpenTofu
-# and bakes the service in. No azure-cli: the azurerm provider authenticates from the
-# ARM_* environment the worker receives, and nothing in scripts/ shells out to `az`.
-FROM public.ecr.aws/nullplatform/scopes/worker-bridge:2.0.9
+# Worker image: the bridge runs the entrypoint on every action. Add the tools your steps need.
+FROM public.ecr.aws/nullplatform/scopes/worker-bridge:2.0.11
 
 # OpenTofu, pinned. The scripts need it on PATH.
 ARG TOFU_VERSION=1.13.11
