@@ -1,0 +1,52 @@
+#!/bin/bash
+# shellcheck source-path=SCRIPTDIR
+# unlink: revokes the data roles of each identity of its application the link covers or
+# granted.
+set -euo pipefail
+# shellcheck source=lib/context
+source "$SERVICE_PATH/scripts/lib/context"
+# shellcheck source=lib/tofu
+source "$SERVICE_PATH/scripts/lib/tofu"
+# shellcheck source=lib/link
+source "$SERVICE_PATH/scripts/lib/link"
+
+: "${LINK_ID:?LINK_ID is required}"
+if [ -z "$(echo "$STORED" | jq -r '.store_name // empty')" ]; then
+  echo "The service has no store; nothing to revoke"
+  exit 0
+fi
+validate_name
+
+if [ -z "$APP_IDENTITY_RESOURCE_GROUP" ]; then
+  echo "Link $LINK_ID removed (no APPCONFIG_APP_IDENTITY_RESOURCE_GROUP, so no link could grant anything)"
+  exit 0
+fi
+
+# shellcheck source=lib/identity
+source "$SERVICE_PATH/scripts/lib/identity"
+validate_identity_settings
+
+# What the link covers now, together with what it stored as granted: a scope may have gone
+# or changed its identity since the last link-update. When the scopes cannot be resolved
+# (the linked scope is gone, for instance), the stored identities are taken alone.
+LINK_JSON=$(current_link)
+LINK_APPLICATION_ID=$(application_of "$(echo "$LINK_JSON" | jq -r '.entity_nrn // ""')")
+[[ "$LINK_APPLICATION_ID" =~ ^[0-9]+$ ]] || die "could not resolve the application of link $LINK_ID; nothing was revoked"
+if ! COVERED=$(link_identities "$LINK_JSON" quiet); then
+  warn "could not resolve the scopes link $LINK_ID covers; taking the identities it stored as granted"
+  COVERED='[]'
+fi
+CANDIDATES=$(jq -nc --argjson covered "$COVERED" --argjson stored "$(stored_identities "$LINK_JSON")" '
+  ($covered | map({name, principal_id, resource_id})) + $stored | unique_by(.principal_id)')
+
+# Only identities of this link's application, verified in Azure, are revoked (owned_identities).
+OWNED=$(owned_identities "$CANDIDATES")
+
+if [ "$(echo "$OWNED" | jq 'length')" -eq 0 ]; then
+  echo "Link $LINK_ID removed: it covers no identity of its application, nothing to revoke"
+  exit 0
+fi
+# Both roles: what the link's attributes say it had is not trusted to narrow the revoke.
+NAMES=$(echo "$OWNED" | jq -c 'map({(.principal_id): .name}) | add // {}')
+revoke_roles "$(grants_of "$OWNED" all)" "$NAMES"
+echo "Link $LINK_ID removed"

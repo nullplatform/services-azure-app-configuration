@@ -1,0 +1,89 @@
+#!/bin/bash
+# shellcheck source-path=SCRIPTDIR
+# link / link-update: hands the store to the linked application through the link's exported
+# attributes (<SLUG>_APPCONFIG_ENDPOINT, _STORE_NAME). The store accepts Microsoft Entra ID
+# only, so there is no secret: the link grants App Configuration Data Reader (read) or Data
+# Owner (read_write) on the store to the managed identities the scopes it covers publish
+# (README, Links); the application signs in as its own identity.
+set -euo pipefail
+# shellcheck source=lib/context
+source "$SERVICE_PATH/scripts/lib/context"
+# shellcheck source=lib/tofu
+source "$SERVICE_PATH/scripts/lib/tofu"
+# shellcheck source=lib/link
+source "$SERVICE_PATH/scripts/lib/link"
+# shellcheck source=lib/identity
+source "$SERVICE_PATH/scripts/lib/identity"
+
+: "${LINK_ID:?LINK_ID is required}"
+[ -n "$(echo "$STORED" | jq -r '.store_name // empty')" ] || die "the service has no store yet; wait for its creation to finish"
+validate_name
+validate_identity_settings
+
+# The access is set on the link create and fixed afterwards: a link-update keeps the stored
+# one, whatever its parameters say, so what was granted is also what is revoked.
+if [ "$ACTION_TYPE" = "create" ]; then
+  ACCESS=$(echo "$CONTEXT" | jq -r '.parameters.access // .parameters.attributes.access // .link.attributes.access // "read"')
+else
+  ACCESS=$(echo "$CONTEXT" | jq -r '.link.attributes.access // "read"')
+fi
+[[ "$ACCESS" =~ ^(read|read_write)$ ]] || die "access must be read or read_write, got '$ACCESS'"
+ROLE=$(link_roles "$ACCESS")
+
+echo "link=$LINK_ID store=$STORE_NAME access=$ACCESS role=$ROLE"
+
+LINK_JSON=$(current_link)
+LINK_APPLICATION_ID=$(application_of "$(echo "$LINK_JSON" | jq -r '.entity_nrn // ""')")
+IDENTITIES=$(link_identities "$LINK_JSON") || die "could not resolve the identities link $LINK_ID grants"
+COUNT=$(echo "$IDENTITIES" | jq 'length')
+echo "Link $LINK_ID: covers $COUNT identit$([ "$COUNT" -eq 1 ] && echo y || echo ies)$(echo "$IDENTITIES" |
+  jq -r 'if length > 0 then ": " + ([.[] | "\(.name) (\(.principal_id), scope \(.scopes | join(", ")))"] | join("; ")) else "" end')"
+if [ "$COUNT" -eq 0 ]; then
+  warn "link $LINK_ID covers no scope that publishes an Azure managed identity, so nothing is granted. Create the application's scopes with IAM.MODE azure and IAM.IDENTITY scope (or update the existing ones), then update this link"
+fi
+
+# Each identity must exist in Azure at the published resource id, with the published
+# principal id and the tags of the link's application and of the scope that published it,
+# before anything is granted.
+while IFS= read -r identity; do
+  [ -n "$identity" ] || continue
+  resource=$(echo "$identity" | jq -r '.resource_id')
+  principal=$(echo "$identity" | jq -r '.principal_id')
+  scopes=$(echo "$identity" | jq -r '.scopes | join(", ")')
+  rc=0
+  lookup_identity "$resource" "$principal" "$LINK_APPLICATION_ID" "$(echo "$identity" | jq -c '.scopes')" || rc=$?
+  [ "$rc" -ne 2 ] ||
+    die "managed identity $resource, published by scope(s) $scopes, does not exist in Azure: update the scope(s) so they publish their current identity, then this link"
+  [ "$rc" -ne 3 ] ||
+    die "managed identity $resource, published by scope(s) $scopes, does not have the published principal id $principal: update the scope(s) so they publish their current identity, then this link"
+  [ "$rc" -ne 4 ] ||
+    die "managed identity $resource, published by scope(s) $scopes, is not tagged as the identity of a single scope of application $LINK_APPLICATION_ID (application_id and scope_id): it is not granted. Links need IAM.IDENTITY scope"
+done < <(echo "$IDENTITIES" | jq -c '.[]')
+
+CURRENT_GRANTS=$(grants_of "$IDENTITIES" "$ACCESS")
+while read -r principal role; do
+  [ -n "$principal" ] || continue
+  grant_role "$principal" "$role"
+done <<<"$CURRENT_GRANTS"
+
+# What this link granted before and no longer covers (a scope gone, the link's dimensions
+# or the scope's identity changed). Only identities of this application, verified in Azure,
+# are revoked (owned_identities).
+STORED_IDENTITIES=$(stored_identities "$LINK_JSON" | jq -c --argjson current "$IDENTITIES" \
+  '[.[] | select(.principal_id as $p | $current | map(.principal_id) | index($p) | not)]')
+STORED_IDENTITIES=$(owned_identities "$STORED_IDENTITIES")
+STALE=$(comm -23 <(grants_of "$STORED_IDENTITIES" "$ACCESS" | sort -u) <(printf '%s\n' "$CURRENT_GRANTS" | sed '/^$/d' | sort -u))
+NAMES=$(jq -nc --argjson a "$STORED_IDENTITIES" --argjson b "$IDENTITIES" '$a + $b | map({(.principal_id): .name}) | add // {}')
+revoke_roles "$STALE" "$NAMES"
+
+# Not exported: only what to revoke on a later link-update or unlink.
+GRANTED=$(echo "$IDENTITIES" | jq -c 'map({name, principal_id, resource_id})')
+ATTRS=$(jq -n \
+  --arg access "$ACCESS" \
+  --arg endpoint "$STORE_ENDPOINT" \
+  --arg store "$STORE_NAME" \
+  --argjson identities "$GRANTED" \
+  '{access: $access, appconfig_endpoint: $endpoint, appconfig_store_name: $store,
+    appconfig_identities: $identities}')
+store_link_attributes "$ATTRS"
+echo "Link $LINK_ID: appconfig_endpoint=$STORE_ENDPOINT appconfig_store_name=$STORE_NAME, $COUNT identit$([ "$COUNT" -eq 1 ] && echo y || echo ies) granted $ROLE"

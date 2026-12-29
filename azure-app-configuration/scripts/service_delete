@@ -1,0 +1,30 @@
+#!/bin/bash
+# shellcheck source-path=SCRIPTDIR
+# delete: refuses while applications are linked, then deletes the store with its key-values
+# and feature flags.
+set -euo pipefail
+# shellcheck source=lib/context
+source "$SERVICE_PATH/scripts/lib/context"
+# shellcheck source=lib/tofu
+source "$SERVICE_PATH/scripts/lib/tofu"
+
+# STORE_NAME is the stored one, or the derived one when a create failed before storing it:
+# the import below finds the store that create may have left, and is a no-op when there is
+# none.
+validate_name
+
+"$SERVICE_PATH/scripts/assert_no_links"
+
+VARS=$(jq -n \
+  --arg subscription_id "$SUBSCRIPTION_ID" \
+  --arg resource_group_name "$RESOURCE_GROUP" \
+  --arg store_name "$STORE_NAME" \
+  --arg sku "$SKU" \
+  --arg service_id "$SERVICE_ID" \
+  '{subscription_id: $subscription_id, resource_group_name: $resource_group_name,
+    store_name: $store_name, sku: $sku, service_id: $service_id}')
+
+# On the Standard and Premium plans Azure keeps the deleted store recoverable for its
+# retention period; its name carries the service id, so it is never asked for again.
+run_tofu deployment "$SERVICE_ID/store" destroy "$VARS" "azurerm_app_configuration.this=$STORE_ID"
+echo "Deleted store $STORE_NAME from $RESOURCE_GROUP"
