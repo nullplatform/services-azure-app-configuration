@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.0.1](https://github.com/nullplatform/services-azure-app-configuration/compare/v1.0.0...v1.0.1) (2026-12-29)
+
+
+### Bug Fixes
+
+* **deps:** bump nullplatform/scopes/worker-bridge from 2.0.9 to 2.0.11 ([f478ee4](https://github.com/nullplatform/services-azure-app-configuration/commit/f478ee4e4f89e8b0a751cd7eb2a9f934e6bc4491))
+
 ## 1.0.0 (2026-12-29)
 
 
